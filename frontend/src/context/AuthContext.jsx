@@ -4,30 +4,41 @@ import * as storage from '../services/storage';
 
 const AuthContext = createContext(null);
 
+// A login error that keeps the backend's machine-readable code (e.g. EMAIL_NOT_VERIFIED) for the form to react to
+function authError(err, fallback) {
+  const error = new Error(getErrorMessage(err, fallback));
+  error.code = err.response?.data?.code;
+  return error;
+}
+
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(() => storage.getCurrentUser());
+  // Everyone starts as a guest. A cached session is only picked up when a real login left both a token and a
+  // user behind (storage.purgeStaleSession already deleted anything else), and it is re-checked with the server below.
+  const [user, setUser] = useState(() => (storage.getToken() ? storage.getCurrentUser() : null));
   const [token, setTokenState] = useState(() => storage.getToken());
   const [isLoading, setIsLoading] = useState(true);
 
-  // On load, refresh the cached profile from the backend (role and restriction may have changed)
   useEffect(() => {
     let isMounted = true;
 
     async function initAuth() {
-      if (storage.getToken() && storage.getCurrentUser()) {
+      if (storage.getToken()) {
         try {
           const res = await userApi.getMe();
           if (res?.success && res.user && isMounted) {
             setUser(storage.saveUser({ ...res.user, token: storage.getToken() }));
           }
         } catch (err) {
-          // 401 (expired token) or 403 (restricted account): log out. Network errors keep the cached session.
+          // Expired, logged-out, restricted, unverified or deleted account: the saved session is dropped.
+          // Only a network failure keeps it, so a brief outage doesn't log everybody out.
           if ([401, 403].includes(err.response?.status) && isMounted) {
             storage.clearUser();
             setUser(null);
             setTokenState(null);
           }
         }
+      } else if (isMounted) {
+        setUser(null);
       }
       if (isMounted) setIsLoading(false);
     }
@@ -36,8 +47,9 @@ export function AuthProvider({ children }) {
 
     // Cross-tab sync, and forced logout when any request gets a 401 (see services/api.js)
     const syncFromStorage = () => {
-      setUser(storage.getCurrentUser());
-      setTokenState(storage.getToken());
+      const t = storage.getToken();
+      setTokenState(t);
+      setUser(t ? storage.getCurrentUser() : null);
     };
     window.addEventListener('storage', syncFromStorage);
     window.addEventListener('campuskart_logged_out', syncFromStorage);
@@ -56,28 +68,29 @@ export function AuthProvider({ children }) {
     return { success: true, user: savedUser };
   };
 
-  // Login: errors (wrong password, restricted, server down) are shown to the user, never faked
+  // Login: errors (wrong password, wrong domain, unverified, server down) are shown to the user, never faked
   const login = useCallback(async (email, password) => {
     try {
       const response = await authApi.login(email, password);
       return startSession(response);
     } catch (err) {
-      throw new Error(getErrorMessage(err, 'Login failed'));
+      throw authError(err, 'Login failed');
     }
   }, []);
 
+  // Registration creates the account and logs the new student straight in
   const register = useCallback(async ({ name, email, password }) => {
     try {
       const response = await authApi.register({ name, email, password });
       return startSession(response);
     } catch (err) {
-      throw new Error(getErrorMessage(err, 'Registration failed'));
+      throw authError(err, 'Registration failed');
     }
   }, []);
 
   const logout = useCallback(async () => {
     try {
-      await authApi.logout();
+      await authApi.logout(); // revokes this token on the server while it is still attached to the request
     } finally {
       storage.clearUser();
       setUser(null);
@@ -108,17 +121,17 @@ export function AuthProvider({ children }) {
     return updated;
   }, []);
 
-  const normalizedRole = (user?.role || '').toUpperCase();
-  const isAdmin = normalizedRole === 'ADMIN';
-  const isStudent = normalizedRole === 'STUDENT';
-  const isAuthenticated = Boolean(user && user.isLoggedIn && token);
+  // "Logged in" needs BOTH a token and a user. Without them nothing below exposes a profile.
+  const isAuthenticated = Boolean(user && token);
+  const currentUser = isAuthenticated ? user : null;
+  const normalizedRole = (currentUser?.role || '').toUpperCase();
 
   const value = {
-    user,
-    token,
+    user: currentUser,
+    token: isAuthenticated ? token : null,
     isAuthenticated,
-    isAdmin,
-    isStudent,
+    isAdmin: normalizedRole === 'ADMIN',
+    isStudent: normalizedRole === 'STUDENT',
     isLoading,
     login,
     register,

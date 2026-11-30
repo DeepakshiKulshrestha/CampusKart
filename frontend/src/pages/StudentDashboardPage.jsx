@@ -14,8 +14,7 @@ import {
   Receipt,
   Send,
 } from 'lucide-react';
-import { getConversationsByUser } from '../services/storage';
-import { productApi, interestApi, transactionApi, savedApi, getErrorMessage } from '../services/api';
+import { productApi, interestApi, transactionApi, savedApi, chatApi, getErrorMessage } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { STATUS_BADGE, formatDate } from '../utils/constants';
 import Button from '../components/Button';
@@ -87,7 +86,8 @@ export default function StudentDashboardPage() {
     const results = await Promise.allSettled(ids.map((id) => productApi.getProductById(id)));
     setSavedProducts(results.filter((r) => r.status === 'fulfilled').map((r) => r.value.product));
 
-    if (user) setConversations(getConversationsByUser(user.id, user.email));
+    // Real conversations from the server; a failure here must not break the rest of the dashboard
+    chatApi.list().then((d) => setConversations(d.conversations || [])).catch(() => setConversations([]));
   }, [user]);
 
   useEffect(() => {
@@ -263,10 +263,11 @@ export default function StudentDashboardPage() {
               <div className="rounded-4xl border border-[#E8E8E8] bg-white p-6 shadow-card">
                 <div className="flex items-center gap-2">
                   <MessageSquare className="h-4 w-4 text-[#0638C9]" />
-                  <h3 className="text-xs font-heading font-extrabold uppercase tracking-wider text-[#62666F]">Chats (demo)</h3>
+                  <h3 className="text-xs font-heading font-extrabold uppercase tracking-wider text-[#62666F]">Messages</h3>
                 </div>
                 <p className="mt-2 text-[11px] text-[#62666F]">
-                  {conversations.length} conversation{conversations.length === 1 ? '' : 's'}, stored on this device only.
+                  {conversations.length} conversation{conversations.length === 1 ? '' : 's'}
+                  {conversations.reduce((n, c) => n + (c.unread || 0), 0) > 0 ? `, ${conversations.reduce((n, c) => n + (c.unread || 0), 0)} unread` : ''}.
                 </p>
                 <Link to="/chat" className="mt-3 inline-flex items-center gap-1 text-xs font-heading font-bold text-[#0638C9] hover:underline">
                   Open chat <ArrowRight className="h-3.5 w-3.5" />
@@ -276,7 +277,7 @@ export default function StudentDashboardPage() {
 
             <div className="rounded-4xl border border-dashed border-[#E8E8E8] bg-white/60 p-5 text-center text-[11px] text-[#62666F]">
               <Heart className="mx-auto mb-1 h-4 w-4 text-red-400" />
-              Saved items and demo chats are kept in this browser, not in your account.
+              Saved items are kept in this browser, not in your account.
             </div>
           </div>
         </div>

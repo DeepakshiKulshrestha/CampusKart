@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { useParams, useNavigate, Link, useLocation } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -17,8 +17,7 @@ import {
   Tag,
   Hourglass,
 } from 'lucide-react';
-import { getOrCreateConversation } from '../services/storage';
-import { productApi, interestApi, reportApi, savedApi, getErrorMessage } from '../services/api';
+import { productApi, interestApi, reportApi, savedApi, chatApi, getErrorMessage } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { getProductImageUrl, getProductImages, DEFAULT_PRODUCT_IMAGE } from '../utils/imageUrl';
 import { REPORT_REASONS, STATUS_BADGE, formatAge, formatDate } from '../utils/constants';
@@ -27,6 +26,7 @@ import Modal from '../components/Modal';
 import LoadingSpinner from '../components/LoadingSpinner';
 import ProductCard from '../components/ProductCard';
 import ErrorMessage from '../components/ErrorMessage';
+import { LOGIN_REQUIRED_MESSAGE } from '../components/ProtectedRoute';
 import PriceFairnessLabel from '../components/PriceFairnessLabel';
 
 const inr = (n) => `₹${Number(n || 0).toLocaleString('en-IN')}`;
@@ -35,7 +35,7 @@ export default function ProductDetailsPage() {
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
-  const { user, isAuthenticated, isAdmin } = useAuth();
+  const { user, isAuthenticated, isAdmin, isLoading: authLoading } = useAuth();
 
   const [product, setProduct] = useState(null);
   const [loadError, setLoadError] = useState({ status: 0, message: '' });
@@ -51,6 +51,13 @@ export default function ProductDetailsPage() {
   const [interestMessage, setInterestMessage] = useState('Hi! I am interested in this item. When can we meet on campus?');
   const [isSubmittingInterest, setIsSubmittingInterest] = useState(false);
   const [interestFeedback, setInterestFeedback] = useState({ type: '', message: '' });
+
+  // Contact seller (real chat)
+  const [isContactOpen, setIsContactOpen] = useState(false);
+  const [contactMessage, setContactMessage] = useState('');
+  const [isSendingContact, setIsSendingContact] = useState(false);
+  const [contactFeedback, setContactFeedback] = useState('');
+  const resumedIntent = useRef(false);
 
   // Report
   const [isReportOpen, setIsReportOpen] = useState(false);
@@ -99,6 +106,23 @@ export default function ProductDetailsPage() {
     loadMyInterest();
   }, [loadMyInterest]);
 
+  // Came back from the login page with the action the visitor originally tried: open it now
+  useEffect(() => {
+    const intent = location.state?.intent;
+    if (!intent || resumedIntent.current || authLoading || !isAuthenticated || !product) return;
+    resumedIntent.current = true;
+    navigate(location.pathname, { replace: true, state: null });
+    const own = String(user?.id) === String(product.sellerId);
+    if (own || isAdmin || product.status !== 'AVAILABLE') return;
+    if (intent === 'contact') {
+      setContactFeedback('');
+      setContactMessage(`Hi! Is "${product.title}" still available?`);
+      setIsContactOpen(true);
+    } else if (intent === 'interest') {
+      setIsInterestModalOpen(true);
+    }
+  }, [location, authLoading, isAuthenticated, product, user, isAdmin, navigate]);
+
   const handleToggleSave = () => {
     if (!product) return;
     setIsSaved(savedApi.toggle(product.id));
@@ -110,21 +134,42 @@ export default function ProductDetailsPage() {
     setTimeout(() => setCopiedLink(false), 2000);
   };
 
-  const requireLogin = () => {
+  // Guests are sent to log in with the reason, and brought back here (re-opening the action) afterwards
+  const requireLogin = (intent) => {
     if (isAuthenticated) return false;
-    navigate('/login', { state: { from: location } });
+    navigate('/login', { state: { from: location, intent, message: LOGIN_REQUIRED_MESSAGE } });
     return true;
   };
 
-  // Chat is a local demo (stored on this device only)
+  const openContact = () => {
+    setContactFeedback('');
+    setContactMessage(`Hi! Is "${product?.title}" still available?`);
+    setIsContactOpen(true);
+  };
+
   const handleStartChat = () => {
-    if (requireLogin() || isOwner || !isAvailable) return;
-    const conv = getOrCreateConversation({ productId: product.id, buyer: user, seller: product.seller });
-    navigate(`/chat/${conv.id}`);
+    if (requireLogin('contact') || isOwner || !isAvailable) return;
+    openContact();
+  };
+
+  const handleSendContact = async (e) => {
+    e.preventDefault();
+    if (!contactMessage.trim()) return setContactFeedback('Please write a message.');
+    setIsSendingContact(true);
+    setContactFeedback('');
+    try {
+      const res = await chatApi.start(product.id, contactMessage.trim());
+      setIsContactOpen(false);
+      navigate(`/chat/${res.conversationId}`);
+    } catch (err) {
+      setContactFeedback(getErrorMessage(err, 'Could not send your message'));
+    } finally {
+      setIsSendingContact(false);
+    }
   };
 
   const handleExpressInterestClick = () => {
-    if (requireLogin() || isOwner || !isAvailable) return;
+    if (requireLogin('interest') || isOwner || !isAvailable) return;
     setInterestFeedback({ type: '', message: '' });
     setIsInterestModalOpen(true);
   };
@@ -147,7 +192,7 @@ export default function ProductDetailsPage() {
   };
 
   const openReport = () => {
-    if (requireLogin()) return;
+    if (requireLogin('report')) return;
     setReportFeedback({ type: '', message: '' });
     setIsReportOpen(true);
   };
@@ -400,8 +445,8 @@ export default function ProductDetailsPage() {
                 ) : isAdmin ? (
                   <p className="rounded-3xl bg-[#F5F5F2] p-4 text-center text-xs text-[#62666F]">Admins manage the marketplace and can't buy listings.</p>
                 ) : (
-                  canSendNewInterest && (
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                  <div className={`grid grid-cols-1 gap-2.5 ${canSendNewInterest ? 'sm:grid-cols-2' : ''}`}>
+                    {canSendNewInterest && (
                       <Button
                         size="lg"
                         variant="primary"
@@ -411,18 +456,17 @@ export default function ProductDetailsPage() {
                       >
                         I'm Interested
                       </Button>
-                      <Button
-                        size="lg"
-                        variant="white"
-                        icon={MessageSquare}
-                        onClick={handleStartChat}
-                        title="Demo chat, stored on this device only"
-                        className="w-full text-xs uppercase tracking-wider shadow-sm font-heading font-black"
-                      >
-                        Chat (demo)
-                      </Button>
-                    </div>
-                  )
+                    )}
+                    <Button
+                      size="lg"
+                      variant="white"
+                      icon={MessageSquare}
+                      onClick={handleStartChat}
+                      className="w-full text-xs uppercase tracking-wider shadow-sm font-heading font-black"
+                    >
+                      Contact Seller
+                    </Button>
+                  </div>
                 )}
 
                 <div className="flex gap-2">
@@ -521,6 +565,31 @@ export default function ProductDetailsPage() {
           <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
             <Button type="button" variant="ghost" size="sm" onClick={() => setIsInterestModalOpen(false)}>Cancel</Button>
             <Button type="submit" variant="primary" size="sm" isLoading={isSubmittingInterest} icon={Send}>Send request</Button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Contact seller */}
+      <Modal isOpen={isContactOpen} onClose={() => setIsContactOpen(false)} title="Message the seller" size="md">
+        <form onSubmit={handleSendContact} className="space-y-4">
+          <p className="text-xs text-slate-600">
+            Start a conversation with <strong>{product.seller?.name}</strong> about <strong>{product.title}</strong>. They will get an email and can reply in Messages.
+          </p>
+          {contactFeedback && <div className="rounded-xl border border-red-200 bg-red-50 p-3 text-xs font-semibold text-red-800">{contactFeedback}</div>}
+          <div>
+            <label htmlFor="contact-message" className="block text-xs font-semibold text-slate-700 mb-1">Your message</label>
+            <textarea
+              id="contact-message"
+              rows={4}
+              maxLength={2000}
+              value={contactMessage}
+              onChange={(e) => setContactMessage(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 p-3.5 text-sm text-slate-900 focus:border-blue-600 focus:outline-none"
+            />
+          </div>
+          <div className="pt-2 flex justify-end gap-2 border-t border-slate-100">
+            <Button type="button" variant="ghost" size="sm" onClick={() => setIsContactOpen(false)}>Cancel</Button>
+            <Button type="submit" variant="primary" size="sm" isLoading={isSendingContact} icon={Send}>Send message</Button>
           </div>
         </form>
       </Modal>

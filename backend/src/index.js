@@ -1,5 +1,6 @@
 import "dotenv/config"; // must be first: imported modules (e.g. cloudinary.config.js) read process.env at load time
 import express from "express";
+import { createServer } from "node:http";
 import cors from "cors";
 import helmet from "helmet";
 import { connectDB } from "./config/db.js";
@@ -10,7 +11,10 @@ import transactionRouter from "./routes/transactionRoutes.js";
 import adminRouter from "./routes/adminRoutes.js";
 import reportRouter from "./routes/reportRoutes.js";
 import aiRouter from "./routes/aiRoutes.js";
+import chatRouter from "./routes/chatRoutes.js";
 import { apiLimiter, authLimiter } from "./middleware/rateLimiter.js";
+import { initRealtime } from "./services/realtime.js";
+import { retryFailedNotifications } from "./services/messageNotification.service.js";
 
 const app = express();
 
@@ -32,7 +36,7 @@ app.use(
     origin: (origin, callback) => callback(null, !origin || allowedOrigins.includes(origin)),
   })
 );
-app.use(express.json());
+app.use(express.json({ limit: "100kb" }));
 app.use("/api", apiLimiter);
 app.post(["/api/auth/login", "/api/auth/register"], authLimiter);
 
@@ -48,6 +52,7 @@ app.use("/api/transactions", transactionRouter);
 app.use("/api/reports", reportRouter);
 app.use("/api/admin", adminRouter);
 app.use("/api/ai", aiRouter);
+app.use("/api/conversations", chatRouter);
 
 // Unknown API route: JSON instead of Express's default HTML page
 app.use("/api", (req, res) => {
@@ -72,9 +77,15 @@ async function start() {
     console.error("Failed to connect to MongoDB:", err.message);
     process.exit(1);
   }
-  app.listen(PORT, () => {
+  // Express and Socket.IO share one HTTP server (and one port)
+  const server = createServer(app);
+  initRealtime(server, allowedOrigins);
+  server.listen(PORT, () => {
     console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  // Re-send chat-notification emails that failed earlier (mail outage, wrong key)
+  setInterval(() => retryFailedNotifications().catch((err) => console.error("[notify] retry failed:", err.message)), 2 * 60 * 1000).unref();
 }
 
 start();

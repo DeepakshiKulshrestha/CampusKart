@@ -11,6 +11,7 @@ import {
   REPORT_STATUS,
 } from '../models/constants.js';
 import { OBJECT_ID } from './http.js';
+import { normalizeEmail, isThaparEmail } from './emailDomain.js';
 
 function validationError(res, zodError) {
   return res.status(400).json({
@@ -20,19 +21,42 @@ function validationError(res, zodError) {
   });
 }
 
-const email = z.string().trim().toLowerCase().pipe(z.email('Invalid email'));
+// Any well-formed address, normalized (trim, NFKC, lowercase). Login uses this because the backend-created admin is exempt.
+const email = z.preprocess(normalizeEmail, z.email('Invalid email'));
+// Students: strictly @thapar.edu. The check runs on the server, whatever the frontend did.
+const thaparEmail = email.refine(isThaparEmail, 'Only @thapar.edu email addresses are allowed');
 
+// bcrypt only uses the first 72 bytes, so cap the length
+const newPassword = z
+  .string()
+  .min(8, 'Password must be at least 8 characters')
+  .max(72, 'Password must be at most 72 characters')
+  .refine((p) => /[A-Za-z]/.test(p) && /\d/.test(p), 'Password must contain at least one letter and one number');
+
+// "role" is not accepted at all: public signup can only ever create a STUDENT
 const registerSchema = z.object({
   name: z.string().trim().min(2, 'Name must be at least 2 characters').max(60, 'Name must be at most 60 characters'),
-  email,
-  // bcrypt only uses the first 72 bytes, so cap the length
-  password: z.string().min(8, 'Password must be at least 8 characters').max(72, 'Password must be at most 72 characters'),
-  role: z.enum(ROLES).default('STUDENT'),
+  email: thaparEmail,
+  password: newPassword,
 });
 
 const loginSchema = z.object({
   email,
-  password: z.string().min(1, 'Password is required'),
+  password: z.string().min(1, 'Password is required').max(200),
+});
+
+const tokenField = z.string('token is required').trim().regex(/^[a-f0-9]{64}$/, 'Invalid or expired link');
+const verifyEmailSchema = z.object({ token: tokenField });
+const resetPasswordSchema = z.object({ token: tokenField, password: newPassword });
+const emailOnlySchema = z.object({ email: thaparEmail });
+
+// ---- Chat ----
+const startConversationSchema = z.object({
+  productId: z.string('productId is required').regex(OBJECT_ID, 'Invalid productId'),
+  message: z.string('message is required').trim().min(1, 'Message cannot be empty').max(2000, 'Message must be at most 2000 characters'),
+});
+const sendMessageSchema = z.object({
+  message: z.string('message is required').trim().min(1, 'Message cannot be empty').max(2000, 'Message must be at most 2000 characters'),
 });
 
 // Only name and profileImage are user-editable; any other keys (email, role, ...) are stripped.
@@ -225,6 +249,11 @@ export {
   reviewAiFlagSchema,
   registerSchema,
   loginSchema,
+  verifyEmailSchema,
+  resetPasswordSchema,
+  emailOnlySchema,
+  startConversationSchema,
+  sendMessageSchema,
   updateMeSchema,
   createProductSchema,
   updateProductSchema,

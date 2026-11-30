@@ -20,8 +20,22 @@ const userSchema = new mongoose.Schema(
       validate: { validator: (v) => !v || URL_REGEX.test(v), message: 'profileImage must be a Cloudinary URL' },
     },
     isRestricted: { type: Boolean, default: false },
+    // Students must confirm their @thapar.edu mailbox before they can sign in. Admins are created by a backend script.
+    isEmailVerified: { type: Boolean, default: false },
+    // Bumped on password reset: every JWT issued earlier carries the old number and stops working
+    tokenVersion: { type: Number, default: 0 },
   },
-  { timestamps: true, toJSON: { transform: (_, r) => { delete r.passwordHash; delete r.__v; return r; } } }
+  {
+    timestamps: true,
+    toJSON: {
+      transform: (_, r) => {
+        delete r.passwordHash;
+        delete r.tokenVersion;
+        delete r.__v;
+        return r;
+      },
+    },
+  }
 );
 
 userSchema.index({ role: 1, createdAt: -1 }); // admin user lists
