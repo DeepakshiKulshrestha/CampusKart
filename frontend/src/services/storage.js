@@ -79,8 +79,28 @@ export function removeToken() {
   localStorage.removeItem(TOKEN_KEY);
 }
 
+// A session only counts if it came from a real backend login: a token AND a user whose id is a MongoDB ObjectId.
+// Anything else (an old demo user such as "user-1", a user without a token, a token without a user, bad JSON)
+// is deleted on startup, so a visitor is never silently logged in as somebody else.
+export function purgeStaleSession() {
+  try {
+    const raw = localStorage.getItem(USER_KEY);
+    const token = localStorage.getItem(TOKEN_KEY);
+    const user = raw ? JSON.parse(raw) : null;
+    const isReal = Boolean(token && user && /^[a-f0-9]{24}$/i.test(String(user.id)));
+    if (!isReal) {
+      localStorage.removeItem(USER_KEY);
+      localStorage.removeItem(TOKEN_KEY);
+    }
+  } catch {
+    localStorage.removeItem(USER_KEY);
+    localStorage.removeItem(TOKEN_KEY);
+  }
+}
+
 // Initialize defaults in localStorage if not set or migrate if older version
 export function initLocalStorage() {
+  purgeStaleSession();
   const storedVersion = localStorage.getItem(STORAGE_VERSION_KEY);
 
   // If storage is uninitialized or from legacy version, seed fresh TIET data
@@ -95,26 +115,7 @@ export function initLocalStorage() {
     localStorage.setItem(TRANSACTIONS_KEY, JSON.stringify(INITIAL_TRANSACTIONS));
     localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(INITIAL_CONVERSATIONS));
 
-    // Seed default student: Aarav Sharma (Hostel J, Computer Engineering)
-    const defaultStudent = {
-      id: 'user-1',
-      name: 'Aarav Sharma',
-      firstName: 'Aarav',
-      lastName: 'Sharma',
-      email: 'asharma_be23@thapar.edu',
-      college: 'Thapar Institute of Engineering & Technology',
-      role: 'STUDENT',
-      isLoggedIn: true,
-      major: 'Computer Engineering',
-      phone: '+91 98765 43210',
-      dorm: 'Hostel J, Room 314',
-      bio: '3rd year Computer Engineering student at TIET. Passionate about systems programming, robotics, and campus hardware reuse. Selling gear I no longer need.',
-      joinedDate: 'August 2023',
-      verified: true,
-      avatarUrl: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
-      itemsSold: 9,
-    };
-    localStorage.setItem(USER_KEY, JSON.stringify(defaultStudent));
+    // No default user is ever seeded: every visitor starts as a guest.
     return;
   }
 
@@ -142,28 +143,6 @@ export function initLocalStorage() {
   }
   if (!localStorage.getItem(CONVERSATIONS_KEY)) {
     localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(INITIAL_CONVERSATIONS));
-  }
-
-  if (!localStorage.getItem(USER_KEY)) {
-    const defaultStudent = {
-      id: 'user-1',
-      name: 'Aarav Sharma',
-      firstName: 'Aarav',
-      lastName: 'Sharma',
-      email: 'asharma_be23@thapar.edu',
-      college: 'Thapar Institute of Engineering & Technology',
-      role: 'STUDENT',
-      isLoggedIn: true,
-      major: 'Computer Engineering',
-      phone: '+91 98765 43210',
-      dorm: 'Hostel J, Room 314',
-      bio: '3rd year Computer Engineering student at TIET. Passionate about systems programming, robotics, and campus hardware reuse.',
-      joinedDate: 'August 2023',
-      verified: true,
-      avatarUrl: 'https://images.unsplash.com/photo-1535713875002-d1d0cf377fde?auto=format&fit=crop&w=200&q=80',
-      itemsSold: 9,
-    };
-    localStorage.setItem(USER_KEY, JSON.stringify(defaultStudent));
   }
 }
 
@@ -337,7 +316,7 @@ export function saveUser(userData) {
     lastName: userData.lastName || derivedLast || '',
     email: userData.email || '',
     college: userData.college || 'Thapar Institute of Engineering & Technology',
-    role: userData.role || (userData.email?.toLowerCase().includes('admin') ? 'ADMIN' : 'STUDENT'),
+    role: userData.role === 'ADMIN' ? 'ADMIN' : 'STUDENT', // the role always comes from the backend, never guessed from the email
     isLoggedIn: true,
     phone: userData.phone || '+91 98765 00000',
     major: userData.major || 'Engineering Studies',

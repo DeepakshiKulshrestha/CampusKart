@@ -33,7 +33,7 @@ api.interceptors.response.use(
   (error) => {
     if (error.response?.status === 401) {
       const url = error.config?.url || '';
-      const isAuthEndpoint = url.includes('/auth/login') || url.includes('/auth/register');
+      const isAuthEndpoint = url.includes('/auth/');
       if (!isAuthEndpoint && storage.getToken()) {
         storage.clearUser();
         window.dispatchEvent(new Event('campuskart_logged_out'));
@@ -88,9 +88,11 @@ const withProducts = (data) => ({ ...data, items: (data.items || []).map(normali
 export const authApi = {
   // POST /api/auth/login -> { success, token, user }
   login: async (email, password) => (await api.post('/auth/login', { email, password })).data,
-  // POST /api/auth/register -> { success, token, user }
+  // POST /api/auth/register -> { success, token, user }: the new student is logged in straight away
   register: async ({ name, email, password }) => (await api.post('/auth/register', { name, email, password })).data,
-  // POST /api/auth/logout: JWTs are stateless, so this only confirms; the client deletes the token
+  forgotPassword: async (email) => (await api.post('/auth/forgot-password', { email })).data,
+  resetPassword: async (token, password) => (await api.post('/auth/reset-password', { token, password })).data,
+  // POST /api/auth/logout: the server revokes this token; the client then deletes it
   logout: async () => {
     try {
       return (await api.post('/auth/logout')).data;
@@ -194,14 +196,15 @@ export const savedApi = {
   toggle: (id) => storage.toggleSavedItem(id),
 };
 
-// Chat is a demo stored on this device only (outside the blueprint)
+// ---------- Chat (real, stored in the database; the backend checks you are a participant) ----------
 export const chatApi = {
-  getConversations: async (userId, userEmail) => storage.getConversationsByUser(userId, userEmail),
-  getConversationById: async (id) => storage.getConversationById(id),
-  getOrCreateConversation: async (params) => storage.getOrCreateConversation(params),
-  sendMessage: async (params) => storage.sendMessage(params),
-  sendOffer: async (params) => storage.sendOffer(params),
-  respondToOffer: async (params) => storage.respondToOffer(params),
+  list: async () => (await api.get('/conversations')).data,
+  unreadCount: async () => (await api.get('/conversations/unread-count')).data,
+  // "Contact seller": opens or creates the conversation for this listing and sends the first message
+  start: async (productId, message) => (await api.post('/conversations', { productId, message })).data,
+  getMessages: async (conversationId) => (await api.get(`/conversations/${conversationId}/messages`)).data,
+  send: async (conversationId, message) => (await api.post(`/conversations/${conversationId}/messages`, { message })).data,
+  markRead: async (conversationId) => (await api.patch(`/conversations/${conversationId}/read`)).data,
 };
 
 // Drop empty filter values so they don't reach the backend as ""

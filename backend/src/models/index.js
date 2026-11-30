@@ -8,6 +8,28 @@ import AiPrediction from './AiPrediction.model.js';
 import AiFlag from './AiFlag.model.js';
 import ProductEmbedding from './ProductEmbedding.model.js';
 import SearchLog from './SearchLog.model.js';
+import EmailToken from './EmailToken.model.js';
+import RevokedToken from './RevokedToken.model.js';
+import Conversation from './Conversation.model.js';
+import Message from './Message.model.js';
+import MessageNotification from './MessageNotification.model.js';
 import * as constants from './constants.js';
 
-export { User, Product, Interest, Transaction, Report, Settings, AiPrediction, AiFlag, ProductEmbedding, SearchLog, constants };
+export {
+  User,
+  Product,
+  Interest,
+  Transaction,
+  Report,
+  Settings,
+  AiPrediction,
+  AiFlag,
+  ProductEmbedding,
+  SearchLog,
+  EmailToken,
+  RevokedToken,
+  Conversation,
+  Message,
+  MessageNotification,
+  constants,
+};

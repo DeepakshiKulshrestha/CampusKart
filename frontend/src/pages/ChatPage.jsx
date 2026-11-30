@@ -1,32 +1,20 @@
-import { useState, useEffect, useRef } from 'react';
-import { useParams, useNavigate, Link } from 'react-router-dom';
-import {
-  MessageSquare,
-  Send,
-  HandCoins,
-  CheckCircle2,
-  XCircle,
-  Clock,
-  ArrowRight,
-  ShieldCheck,
-  Building,
-  MapPin,
-  ChevronLeft,
-  Tag,
-  ShoppingBag,
-} from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useParams } from 'react-router-dom';
+import { ArrowLeft, MessageSquare, Send } from 'lucide-react';
+import { chatApi, getErrorMessage } from '../services/api';
+import { connectSocket } from '../services/socket';
 import { useAuth } from '../context/AuthContext';
-import {
-  getConversations,
-  getConversationById,
-  sendMessage,
-  sendOffer,
-  respondToOffer,
-  getProductById,
-  formatINR,
-} from '../services/storage';
-import { getProductImageUrl, DEFAULT_PRODUCT_IMAGE } from '../utils/imageUrl';
-import Button from '../components/Button';
+import { DEFAULT_PRODUCT_IMAGE } from '../utils/imageUrl';
+import LoadingSpinner from '../components/LoadingSpinner';
+import ErrorMessage from '../components/ErrorMessage';
+
+const POLL_MS = 20000; // safety net: the list and open thread refresh on a timer even if the socket is down
+
+const timeLabel = (iso) => {
+  const d = new Date(iso);
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? d.toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit' }) : d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
+};
 
 export default function ChatPage() {
   const { conversationId } = useParams();
@@ -34,592 +22,224 @@ export default function ChatPage() {
   const { user } = useAuth();
 
   const [conversations, setConversations] = useState([]);
-  const [activeConv, setActiveConv] = useState(null);
-  const [inputText, setInputText] = useState('');
-  const [offerInput, setOfferInput] = useState('');
-  const [showOfferBox, setShowOfferBox] = useState(false);
-  const [counterForOfferId, setCounterForOfferId] = useState(null);
-  const [notice, setNotice] = useState(null);
-  const messagesEndRef = useRef(null);
+  const [listLoading, setListLoading] = useState(true);
+  const [active, setActive] = useState(null); // { conversation, messages }
+  const [threadLoading, setThreadLoading] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const bottomRef = useRef(null);
+  const activeIdRef = useRef(conversationId);
+  activeIdRef.current = conversationId;
 
-  // Load conversations
-  const loadConversations = () => {
-    const all = getConversations();
-    // Filter for current user
-    const userConvs = all.filter(
-      (c) =>
-        String(c.buyerId) === String(user?.id) ||
-        String(c.sellerId) === String(user?.id) ||
-        (user?.email &&
-          (c.buyerEmail?.toLowerCase() === user.email.toLowerCase() ||
-            c.sellerEmail?.toLowerCase() === user.email.toLowerCase()))
-    );
-
-    setConversations(userConvs);
-
-    if (conversationId) {
-      const target = all.find((c) => String(c.id) === String(conversationId));
-      if (target) {
-        setActiveConv(target);
-      } else if (userConvs.length > 0) {
-        setActiveConv(userConvs[0]);
-      }
-    } else if (userConvs.length > 0 && !activeConv) {
-      setActiveConv(userConvs[0]);
+  const loadList = useCallback(async () => {
+    try {
+      const data = await chatApi.list();
+      setConversations(data.conversations || []);
+    } catch (err) {
+      setError(getErrorMessage(err, 'Could not load your conversations'));
+    } finally {
+      setListLoading(false);
     }
-  };
+  }, []);
+
+  const loadThread = useCallback(async (id, { quiet = false } = {}) => {
+    if (!quiet) setThreadLoading(true);
+    try {
+      const data = await chatApi.getMessages(id);
+      if (activeIdRef.current !== id) return; // user already switched to another conversation
+      setActive({ conversation: data.conversation, messages: data.messages });
+      if (data.conversation.unread > 0) {
+        await chatApi.markRead(id).catch(() => {});
+        loadList();
+      }
+    } catch (err) {
+      if (activeIdRef.current === id) {
+        setActive(null);
+        setError(err.response?.status === 403 ? 'You do not have access to this conversation.' : getErrorMessage(err, 'Could not load this conversation'));
+      }
+    } finally {
+      if (!quiet) setThreadLoading(false);
+    }
+  }, [loadList]);
 
   useEffect(() => {
-    loadConversations();
+    loadList();
+  }, [loadList]);
 
-    const handleUpdate = () => {
-      loadConversations();
+  useEffect(() => {
+    setError('');
+    setActive(null);
+    if (conversationId) loadThread(conversationId);
+  }, [conversationId, loadThread]);
+
+  // Live updates over the socket, plus a slow timer as the fallback
+  useEffect(() => {
+    const socket = connectSocket();
+    const onNew = ({ conversationId: cid, message }) => {
+      loadList();
+      if (cid !== activeIdRef.current) return;
+      setActive((prev) =>
+        prev && !prev.messages.some((m) => m._id === message._id) ? { ...prev, messages: [...prev.messages, message] } : prev
+      );
+      if (String(message.senderId) !== String(user?.id)) chatApi.markRead(cid).then(loadList).catch(() => {});
     };
+    const onRead = ({ conversationId: cid }) => {
+      if (cid !== activeIdRef.current) return;
+      setActive((prev) => (prev ? { ...prev, messages: prev.messages.map((m) => ({ ...m, isRead: true })) } : prev));
+    };
+    socket?.on('message:new', onNew);
+    socket?.on('conversation:read', onRead);
 
-    window.addEventListener('campuskart_chat_updated', handleUpdate);
-    window.addEventListener('campuskart_product_updated', handleUpdate);
+    const timer = setInterval(() => {
+      loadList();
+      if (activeIdRef.current) loadThread(activeIdRef.current, { quiet: true });
+    }, POLL_MS);
+
     return () => {
-      window.removeEventListener('campuskart_chat_updated', handleUpdate);
-      window.removeEventListener('campuskart_product_updated', handleUpdate);
+      socket?.off('message:new', onNew);
+      socket?.off('conversation:read', onRead);
+      clearInterval(timer);
     };
-  }, [conversationId, user]);
+  }, [loadList, loadThread, user?.id]);
 
-  // Keep activeConv synced with updated storage
   useEffect(() => {
-    if (activeConv) {
-      const refreshed = getConversationById(activeConv.id);
-      if (refreshed) {
-        setActiveConv(refreshed);
-      }
-    }
-  }, [conversations]);
+    bottomRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
+  }, [active?.messages.length]);
 
-  // Auto-scroll chat to bottom
-  useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [activeConv?.messages]);
-
-  const showToast = (msg) => {
-    setNotice(msg);
-    setTimeout(() => setNotice(null), 3500);
-  };
-
-  // Determine other participant
-  const isBuyer = String(activeConv?.buyerId) === String(user?.id) ||
-    (user?.email && activeConv?.buyerEmail?.toLowerCase() === user.email?.toLowerCase());
-
-  const otherPersonName = isBuyer ? activeConv?.sellerName : activeConv?.buyerName;
-  const otherPersonEmail = isBuyer ? activeConv?.sellerEmail : activeConv?.buyerEmail;
-  const otherPersonAvatar = isBuyer ? activeConv?.sellerAvatar : activeConv?.buyerAvatar;
-
-  // Real-time product status check
-  const liveProduct = activeConv?.productId ? getProductById(activeConv.productId) : null;
-  const isProductSold = liveProduct?.status?.toUpperCase() === 'SOLD';
-
-  // Sending a regular message
-  const handleSendText = (e) => {
-    e?.preventDefault();
-    if (!inputText.trim() || !activeConv || !user) return;
-
+  const handleSend = async (e) => {
+    e.preventDefault();
+    const text = draft.trim();
+    if (!text || !conversationId || sending) return;
+    setSending(true);
+    setError('');
     try {
-      sendMessage({
-        conversationId: activeConv.id,
-        senderId: user.id || 'user-1',
-        senderName: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.name || 'TIET Student',
-        text: inputText.trim(),
-        type: 'TEXT',
-      });
-      setInputText('');
+      const { message } = await chatApi.send(conversationId, text);
+      setDraft('');
+      setActive((prev) => (prev && !prev.messages.some((m) => m._id === message._id) ? { ...prev, messages: [...prev.messages, message] } : prev));
+      loadList();
     } catch (err) {
-      showToast(err.message);
+      setError(getErrorMessage(err, 'Your message could not be sent'));
+    } finally {
+      setSending(false);
     }
   };
 
-  // Sending an offer
-  const handleSendOffer = (e) => {
-    e?.preventDefault();
-    const amount = parseFloat(offerInput);
-    if (!amount || amount <= 0) {
-      showToast('Please enter a valid INR amount.');
-      return;
-    }
-
-    try {
-      sendOffer({
-        conversationId: activeConv.id,
-        offeredBy: user.id || 'user-1',
-        offeredByName: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.name || 'TIET Student',
-        amount,
-        isCounter: !!counterForOfferId,
-      });
-      setOfferInput('');
-      setShowOfferBox(false);
-      setCounterForOfferId(null);
-      showToast(`Offer of ₹${amount.toLocaleString('en-IN')} proposed!`);
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
-
-  // Accepting or Declining an offer
-  const handleOfferResponse = (offerId, response) => {
-    try {
-      respondToOffer({
-        conversationId: activeConv.id,
-        offerId,
-        response,
-        responderId: user.id || 'user-1',
-        responderName: [user.firstName, user.lastName].filter(Boolean).join(' ') || user.name || 'TIET Student',
-      });
-      showToast(response === 'ACCEPT' ? 'Deal accepted!' : 'Offer declined.');
-    } catch (err) {
-      showToast(err.message);
-    }
-  };
+  const conversation = active?.conversation;
 
   return (
-    <div className="min-h-screen bg-[#F5F5F2] py-6 sm:py-8">
-      <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        
-        {/* Page Header */}
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
-          <div>
-            <div className="inline-flex items-center gap-2 rounded-full bg-[#0638C9]/10 px-3 py-1 text-xs font-heading font-extrabold text-[#0638C9] uppercase tracking-wider mb-2">
-              <ShieldCheck className="h-3.5 w-3.5" />
-              <span>Demo chat, stored on this device</span>
+    <div className="mx-auto max-w-6xl px-4 py-6 sm:px-6 lg:px-8">
+      <h1 className="mb-4 text-2xl font-heading font-black text-[#111111]">Messages</h1>
+      {error && <ErrorMessage title="Messages" message={error} onDismiss={() => setError('')} className="mb-4" />}
+
+      <div className="grid min-h-[70vh] overflow-hidden rounded-4xl border border-[#E8E8E8] bg-white shadow-card md:grid-cols-[320px_1fr]">
+        {/* Conversation list (hidden on phones while a thread is open) */}
+        <aside className={`border-b border-[#E8E8E8] md:border-b-0 md:border-r ${conversationId ? 'hidden md:block' : ''}`}>
+          {listLoading ? (
+            <div className="p-8"><LoadingSpinner label="Loading conversations..." /></div>
+          ) : conversations.length === 0 ? (
+            <div className="p-8 text-center text-sm text-[#62666F]">
+              <MessageSquare className="mx-auto mb-2 h-8 w-8 text-[#0638C9]" />
+              No conversations yet. Open a listing and choose <strong>Contact Seller</strong> to start one.
+              <Link to="/marketplace" className="mt-3 block text-xs font-heading font-bold text-[#0638C9] hover:underline">Browse marketplace</Link>
             </div>
-            <h1 className="font-display text-2xl sm:text-3xl font-black text-[#111111] tracking-tight">
-              STUDENT MESSAGES & PRICE NEGOTIATION
-            </h1>
-            <p className="mt-1 text-xs text-[#62666F]">
-              Demo only: messages are saved in this browser and are not sent to the other student. Use "I'm Interested" on a listing to actually buy.
-            </p>
-          </div>
-
-          <Link to="/marketplace">
-            <Button variant="outline" size="sm" icon={ShoppingBag}>
-              Explore Marketplace
-            </Button>
-          </Link>
-        </div>
-
-        {/* Notice toast */}
-        {notice && (
-          <div className="mb-4 rounded-2xl bg-[#0638C9] p-3 text-center text-xs font-heading font-bold text-white shadow-md animate-in fade-in">
-            {notice}
-          </div>
-        )}
-
-        {/* Main Grid */}
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 bg-white rounded-4xl border border-[#E8E8E8] shadow-card overflow-hidden min-h-[640px]">
-          
-          {/* Left Column: Conversations List */}
-          <aside className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[#E8E8E8] flex flex-col bg-white">
-            <div className="p-4 border-b border-[#E8E8E8] bg-[#FBFBFA]">
-              <div className="flex items-center justify-between">
-                <span className="font-heading font-extrabold text-xs uppercase tracking-wider text-[#111111]">
-                  Active Chats ({conversations.length})
-                </span>
-                <span className="rounded-full bg-[#B7FF00] px-2 py-0.5 text-[10px] font-heading font-black text-[#111111]">
-                  LIVE
-                </span>
-              </div>
-            </div>
-
-            <div className="flex-1 overflow-y-auto divide-y divide-[#E8E8E8]">
-              {conversations.length === 0 ? (
-                <div className="p-8 text-center text-xs text-[#62666F]">
-                  <MessageSquare className="h-8 w-8 text-[#0638C9]/30 mx-auto mb-2" />
-                  <p className="font-heading font-bold text-[#111111]">No active chats yet</p>
-                  <p className="mt-1">Browse items in the marketplace and click "Chat & Negotiate" to begin.</p>
-                </div>
-              ) : (
-                conversations.map((conv) => {
-                  const isCurrent = activeConv?.id === conv.id;
-                  const convIsBuyer = String(conv.buyerId) === String(user?.id);
-                  const partnerName = convIsBuyer ? conv.sellerName : conv.buyerName;
-                  const partnerAvatar = convIsBuyer ? conv.sellerAvatar : conv.buyerAvatar;
-
-                  return (
-                    <button
-                      key={conv.id}
-                      type="button"
-                      onClick={() => {
-                        setActiveConv(conv);
-                        navigate(`/chat/${conv.id}`);
-                      }}
-                      className={`w-full text-left p-4 transition-all flex items-start gap-3 hover:bg-[#F5F5F2] ${
-                        isCurrent ? 'bg-[#0638C9]/5 border-l-4 border-[#0638C9]' : ''
-                      }`}
-                    >
-                      {partnerAvatar ? (
-                        <img
-                          src={partnerAvatar}
-                          alt={partnerName}
-                          className="h-10 w-10 rounded-full object-cover shrink-0 ring-1 ring-[#E8E8E8]"
-                        />
-                      ) : (
-                        <div className="h-10 w-10 rounded-full bg-[#0638C9] text-white font-heading font-bold text-xs grid place-items-center shrink-0">
-                          {partnerName?.[0] || 'T'}
-                        </div>
-                      )}
-
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-baseline justify-between gap-1">
-                          <p className="font-heading font-bold text-xs text-[#111111] truncate">
-                            {partnerName}
-                          </p>
-                          <span className="text-[10px] text-[#62666F] shrink-0">
-                            {new Date(conv.lastMessageAt || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+          ) : (
+            <ul className="max-h-[70vh] overflow-y-auto divide-y divide-[#E8E8E8]">
+              {conversations.map((c) => (
+                <li key={c.id}>
+                  <Link
+                    to={`/chat/${c.id}`}
+                    className={`flex gap-3 p-4 transition hover:bg-[#F5F5F2] ${c.id === conversationId ? 'bg-[#F5F5F2]' : ''}`}
+                  >
+                    <img src={c.productImage || DEFAULT_PRODUCT_IMAGE} alt="" className="h-12 w-12 shrink-0 rounded-xl object-cover" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="truncate text-sm font-heading font-bold text-[#111111]">{c.otherUser?.name || 'Student'}</p>
+                        <span className="shrink-0 text-[10px] text-[#62666F]">{timeLabel(c.lastMessageAt)}</span>
+                      </div>
+                      <p className="truncate text-[11px] font-semibold text-[#0638C9]">{c.productTitle || 'Listing'}</p>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="truncate text-xs text-[#62666F]">{c.lastMessagePreview}</p>
+                        {c.unread > 0 && (
+                          <span className="grid h-5 min-w-5 shrink-0 place-items-center rounded-full bg-[#0638C9] px-1.5 text-[10px] font-bold text-white" aria-label={`${c.unread} unread`}>
+                            {c.unread}
                           </span>
-                        </div>
-
-                        <p className="font-heading font-semibold text-[11px] text-[#0638C9] truncate mt-0.5">
-                          {conv.productTitle}
-                        </p>
-
-                        <p className="text-[11px] text-[#62666F] truncate mt-1">
-                          {conv.lastMessageText || 'Chat started'}
-                        </p>
-
-                        {conv.agreedPrice && (
-                          <div className="mt-1.5 inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-heading font-bold text-emerald-700">
-                            <CheckCircle2 className="h-3 w-3" />
-                            <span>Agreed: {formatINR(conv.agreedPrice)}</span>
-                          </div>
                         )}
                       </div>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-          </aside>
-
-          {/* Right Column: Chat Thread & Negotiations */}
-          <main className="lg:col-span-8 flex flex-col bg-white">
-            {activeConv ? (
-              <>
-                {/* Chat Top Banner / Partner & Item Ribbon */}
-                <div className="border-b border-[#E8E8E8] bg-[#FBFBFA] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-3">
-                    
-                    {/* User info */}
-                    <div className="flex items-center gap-3">
-                      {otherPersonAvatar ? (
-                        <img
-                          src={otherPersonAvatar}
-                          alt={otherPersonName}
-                          className="h-11 w-11 rounded-full object-cover ring-2 ring-[#0638C9]/20"
-                        />
-                      ) : (
-                        <div className="h-11 w-11 rounded-full bg-[#0638C9] text-white font-heading font-bold text-sm grid place-items-center">
-                          {otherPersonName?.[0] || 'T'}
-                        </div>
-                      )}
-                      <div>
-                        <div className="flex items-center gap-2">
-                          <h2 className="font-heading font-black text-sm text-[#111111]">
-                            {otherPersonName}
-                          </h2>
-                          <span className="rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-heading font-bold px-2 py-0.2">
-                            TIET Student
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-[#62666F] flex items-center gap-1.5 mt-0.5">
-                          <Building className="h-3 w-3 text-[#0638C9]" />
-                          <span>{otherPersonEmail}</span>
-                        </p>
-                      </div>
                     </div>
+                  </Link>
+                </li>
+              ))}
+            </ul>
+          )}
+        </aside>
 
-                    {/* Product Quick Glance */}
-                    <div className="flex items-center gap-3 bg-white border border-[#E8E8E8] rounded-2xl p-2 pr-3">
-                      <img
-                        src={getProductImageUrl(activeConv)}
-                        alt={activeConv.productTitle}
-                        className="h-10 w-10 rounded-xl object-cover"
-                        onError={(e) => {
-                          if (e.currentTarget.src !== DEFAULT_PRODUCT_IMAGE) {
-                            e.currentTarget.src = DEFAULT_PRODUCT_IMAGE;
-                          }
-                        }}
-                      />
-                      <div className="text-right">
-                        <p className="font-heading font-bold text-xs text-[#111111] max-w-[160px] truncate">
-                          {activeConv.productTitle}
-                        </p>
-                        <div className="flex items-center justify-end gap-1.5 mt-0.5">
-                          <span className="font-heading font-extrabold text-xs text-[#0638C9]">
-                            {formatINR(activeConv.productPrice)}
-                          </span>
-                          {isProductSold ? (
-                            <span className="rounded-full bg-slate-900 px-1.5 py-0.2 text-[9px] font-heading font-bold text-white">
-                              SOLD
-                            </span>
-                          ) : (
-                            <span className="rounded-full bg-[#B7FF00] px-1.5 py-0.2 text-[9px] font-heading font-bold text-[#111111]">
-                              AVAILABLE
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    </div>
-
-                  </div>
-
-                  {/* Agreed Price Action Ribbon */}
-                  {activeConv.agreedPrice && (
-                    <div className="mt-3 rounded-2xl bg-gradient-to-r from-emerald-500/10 via-[#B7FF00]/20 to-emerald-500/10 border border-emerald-300 p-3 flex flex-wrap items-center justify-between gap-2 animate-in fade-in">
-                      <div className="flex items-center gap-2">
-                        <CheckCircle2 className="h-5 w-5 text-emerald-600 shrink-0" />
-                        <div>
-                          <p className="font-heading font-bold text-xs text-emerald-950">
-                            Deal agreed at {formatINR(activeConv.agreedPrice)}!
-                          </p>
-                          <p className="text-[11px] text-emerald-800">
-                            5% TIET platform commission ({formatINR(activeConv.agreedPrice * 0.05)}) automatically managed.
-                          </p>
-                        </div>
-                      </div>
-
-                      {isBuyer && !isProductSold && (
-                        <Link
-                          to={`/payment/chat-${activeConv.id}?amount=${activeConv.agreedPrice}&productId=${activeConv.productId}&sellerId=${activeConv.sellerId}`}
-                        >
-                          <Button variant="lime" size="sm" icon={ArrowRight} className="font-heading font-black text-xs">
-                            Checkout at {formatINR(activeConv.agreedPrice)}
-                          </Button>
-                        </Link>
-                      )}
-
-                      {isProductSold && (
-                        <span className="rounded-full bg-slate-900 text-white px-3 py-1 text-xs font-heading font-bold">
-                          Item Completed & Paid
-                        </span>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {/* Messages Feed */}
-                <div className="flex-1 overflow-y-auto p-4 sm:p-6 space-y-4 max-h-[480px]">
-                  {activeConv.messages?.map((msg) => {
-                    const isSelf = String(msg.senderId) === String(user?.id);
-                    const isSystem = msg.type === 'SYSTEM';
-
-                    if (isSystem) {
-                      return (
-                        <div key={msg.id} className="text-center my-3">
-                          <span className="inline-block rounded-full bg-[#F5F5F2] border border-[#E8E8E8] px-3.5 py-1 text-[11px] font-medium text-[#62666F]">
-                            {msg.text}
-                          </span>
-                        </div>
-                      );
-                    }
-
-                    // Render Offer Card
-                    if (msg.offer) {
-                      const offer = msg.offer;
-                      const isMyOffer = String(offer.offeredBy) === String(user?.id);
-                      const isPending = offer.status === 'PENDING';
-
-                      return (
-                        <div
-                          key={msg.id}
-                          className={`flex ${isSelf ? 'justify-end' : 'justify-start'}`}
-                        >
-                          <div
-                            className={`max-w-md w-full rounded-3xl p-4 border shadow-sm ${
-                              isSelf
-                                ? 'bg-[#0638C9] text-white border-[#0638C9]'
-                                : 'bg-[#FBFBFA] text-[#111111] border-[#E8E8E8]'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2 border-b pb-2 mb-3 border-current/15">
-                              <div className="flex items-center gap-1.5">
-                                <HandCoins className="h-4 w-4" />
-                                <span className="font-heading font-extrabold text-xs uppercase tracking-wider">
-                                  {msg.type === 'COUNTER_OFFER' ? 'Counteroffer' : 'Price Offer'}
-                                </span>
-                              </div>
-                              <span
-                                className={`rounded-full px-2 py-0.5 text-[10px] font-heading font-black uppercase ${
-                                  offer.status === 'ACCEPTED'
-                                    ? 'bg-[#B7FF00] text-[#111111]'
-                                    : offer.status === 'REJECTED'
-                                    ? 'bg-red-500 text-white'
-                                    : 'bg-white/20 text-current'
-                                }`}
-                              >
-                                {offer.status}
-                              </span>
-                            </div>
-
-                            <p className="text-xs font-medium mb-2">{msg.text}</p>
-
-                            <div className="my-2 p-3 rounded-2xl bg-white/10 border border-current/10 flex items-baseline justify-between">
-                              <span className="text-[11px] font-heading uppercase tracking-wider opacity-80">
-                                Proposed Price:
-                              </span>
-                              <span className="font-heading text-2xl font-black">
-                                {formatINR(offer.amount)}
-                              </span>
-                            </div>
-
-                            {/* Offer recipient controls */}
-                            {!isMyOffer && isPending && (
-                              <div className="mt-3 pt-2 border-t border-current/15 flex flex-wrap gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleOfferResponse(offer.offerId, 'ACCEPT')}
-                                  className="flex-1 rounded-full bg-[#B7FF00] text-[#111111] py-2 px-3 text-xs font-heading font-extrabold uppercase hover:brightness-105 transition"
-                                >
-                                  Accept Offer
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setCounterForOfferId(offer.offerId);
-                                    setShowOfferBox(true);
-                                    setOfferInput(String(offer.amount));
-                                  }}
-                                  className="rounded-full bg-white/20 text-current py-2 px-3 text-xs font-heading font-bold uppercase hover:bg-white/30 transition"
-                                >
-                                  Counter
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => handleOfferResponse(offer.offerId, 'REJECT')}
-                                  className="rounded-full bg-red-500/20 text-current py-2 px-3 text-xs font-heading font-bold uppercase hover:bg-red-500/30 transition"
-                                >
-                                  Decline
-                                </button>
-                              </div>
-                            )}
-
-                            <div className="mt-2 text-right">
-                              <span className="text-[10px] opacity-70">
-                                {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                              </span>
-                            </div>
-                          </div>
-                        </div>
-                      );
-                    }
-
-                    // Regular Text Message
-                    return (
-                      <div
-                        key={msg.id}
-                        className={`flex ${isSelf ? 'justify-end' : 'justify-start'}`}
-                      >
-                        <div
-                          className={`max-w-md rounded-3xl px-4 py-3 text-xs shadow-sm ${
-                            isSelf
-                              ? 'bg-[#0638C9] text-white rounded-br-sm'
-                              : 'bg-[#F5F5F2] text-[#111111] rounded-bl-sm border border-[#E8E8E8]'
-                          }`}
-                        >
-                          <p className="font-heading font-bold text-[10px] opacity-75 mb-0.5">
-                            {msg.senderName}
-                          </p>
-                          <p className="leading-relaxed whitespace-pre-wrap">{msg.text}</p>
-                          <p className={`mt-1 text-[10px] text-right ${isSelf ? 'text-white/70' : 'text-[#62666F]'}`}>
-                            {new Date(msg.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
-                          </p>
-                        </div>
-                      </div>
-                    );
-                  })}
-                  <div ref={messagesEndRef} />
-                </div>
-
-                {/* Offer Input Drawer */}
-                {showOfferBox && (
-                  <div className="p-4 bg-amber-50/90 border-t border-amber-200 animate-in slide-in-from-bottom-2">
-                    <div className="flex items-center justify-between mb-2">
-                      <span className="text-xs font-heading font-extrabold text-amber-900 uppercase">
-                        {counterForOfferId ? 'Make a Counteroffer' : 'Make a Price Offer (in INR ₹)'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => setShowOfferBox(false)}
-                        className="text-amber-700 hover:text-amber-900 text-xs font-bold"
-                      >
-                        Cancel
-                      </button>
-                    </div>
-                    <form onSubmit={handleSendOffer} className="flex gap-2">
-                      <div className="relative flex-1">
-                        <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-heading font-black text-amber-900 text-sm">
-                          ₹
-                        </span>
-                        <input
-                          type="number"
-                          placeholder="e.g. 750"
-                          value={offerInput}
-                          onChange={(e) => setOfferInput(e.target.value)}
-                          className="w-full rounded-2xl border border-amber-300 bg-white pl-8 pr-3 py-2 text-xs font-heading font-bold text-[#111111] focus:outline-none focus:ring-2 focus:ring-[#0638C9]"
-                        />
-                      </div>
-                      <Button variant="primary" size="sm" type="submit" icon={HandCoins}>
-                        Send Offer
-                      </Button>
-                    </form>
-                  </div>
-                )}
-
-                {/* Bottom Input Area */}
-                <div className="p-4 border-t border-[#E8E8E8] bg-[#FBFBFA]">
-                  <form onSubmit={handleSendText} className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowOfferBox((prev) => !prev)}
-                      className="shrink-0 flex items-center gap-1.5 rounded-full border border-[#0638C9] bg-white px-3.5 py-2.5 text-xs font-heading font-bold text-[#0638C9] hover:bg-[#0638C9] hover:text-white transition"
-                    >
-                      <HandCoins className="h-4 w-4" />
-                      <span className="hidden sm:inline">Make Offer</span>
-                    </button>
-
-                    <input
-                      type="text"
-                      placeholder="Type a message (e.g. Can we meet near Hostel J at 5 PM?)..."
-                      value={inputText}
-                      onChange={(e) => setInputText(e.target.value)}
-                      className="flex-1 rounded-full border border-[#E8E8E8] bg-white px-4 py-2.5 text-xs text-[#111111] placeholder:text-[#62666F]/60 focus:outline-none focus:ring-2 focus:ring-[#0638C9]"
-                    />
-
-                    <button
-                      type="submit"
-                      disabled={!inputText.trim()}
-                      className="grid h-10 w-10 place-items-center rounded-full bg-[#0638C9] text-white disabled:opacity-40 hover:scale-105 transition shadow-sm"
-                    >
-                      <Send className="h-4 w-4" />
-                    </button>
-                  </form>
-                </div>
-
-              </>
-            ) : (
-              <div className="flex-1 grid place-items-center p-12 text-center text-[#62666F]">
-                <div>
-                  <MessageSquare className="h-12 w-12 text-[#0638C9]/30 mx-auto mb-3" />
-                  <h3 className="font-heading font-bold text-sm text-[#111111]">
-                    Select a conversation to start chatting
-                  </h3>
-                  <p className="mt-1 text-xs max-w-sm mx-auto">
-                    Choose from your student negotiation threads on the left or reach out to sellers on the marketplace.
+        {/* Thread */}
+        <section className={`flex min-h-[60vh] flex-col ${conversationId ? '' : 'hidden md:flex'}`}>
+          {!conversationId ? (
+            <div className="m-auto p-8 text-center text-sm text-[#62666F]">Select a conversation to read and reply.</div>
+          ) : threadLoading || !conversation ? (
+            <div className="m-auto p-8">{threadLoading ? <LoadingSpinner label="Loading messages..." /> : <p className="text-sm text-[#62666F]">Conversation unavailable.</p>}</div>
+          ) : (
+            <>
+              <header className="flex items-center gap-3 border-b border-[#E8E8E8] p-4">
+                <button type="button" onClick={() => navigate('/chat')} className="md:hidden rounded-full p-1.5 hover:bg-[#F5F5F2]" aria-label="Back to conversations">
+                  <ArrowLeft className="h-5 w-5" />
+                </button>
+                <img src={conversation.productImage || DEFAULT_PRODUCT_IMAGE} alt="" className="h-10 w-10 rounded-xl object-cover" />
+                <div className="min-w-0">
+                  <p className="truncate text-sm font-heading font-bold text-[#111111]">
+                    {conversation.otherUser?.name} <span className="font-normal text-[#62666F]">({conversation.youAre === 'buyer' ? 'seller' : 'buyer'})</span>
                   </p>
+                  <Link to={`/product/${conversation.productId}`} className="truncate text-xs font-semibold text-[#0638C9] hover:underline">
+                    {conversation.productTitle}
+                  </Link>
                 </div>
+              </header>
+
+              <div className="flex-1 space-y-2 overflow-y-auto bg-[#F5F5F2]/60 p-4" style={{ maxHeight: '52vh' }} aria-live="polite">
+                {active.messages.map((m) => {
+                  const mine = String(m.senderId) === String(user?.id);
+                  return (
+                    <div key={m._id} className={`flex ${mine ? 'justify-end' : 'justify-start'}`}>
+                      <div className={`max-w-[80%] rounded-2xl px-3.5 py-2 text-sm shadow-sm ${mine ? 'bg-[#0638C9] text-white' : 'bg-white text-[#111111]'}`}>
+                        <p className="whitespace-pre-wrap break-words">{m.body}</p>
+                        <p className={`mt-1 text-right text-[10px] ${mine ? 'text-blue-100' : 'text-[#62666F]'}`}>
+                          {timeLabel(m.createdAt)}{mine && (m.isRead ? ' · Read' : ' · Sent')}
+                        </p>
+                      </div>
+                    </div>
+                  );
+                })}
+                <div ref={bottomRef} />
               </div>
-            )}
-          </main>
 
-        </div>
-
+              <form onSubmit={handleSend} className="flex items-end gap-2 border-t border-[#E8E8E8] p-3">
+                <textarea
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) handleSend(e);
+                  }}
+                  rows={1}
+                  maxLength={2000}
+                  placeholder="Write a message..."
+                  className="max-h-32 flex-1 resize-none rounded-2xl border border-slate-300 p-3 text-sm focus:border-blue-600 focus:outline-none"
+                  aria-label="Message"
+                />
+                <button
+                  type="submit"
+                  disabled={sending || !draft.trim()}
+                  className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-[#0638C9] text-white transition hover:bg-[#052c9f] disabled:opacity-50"
+                  aria-label="Send message"
+                >
+                  <Send className="h-4 w-4" />
+                </button>
+              </form>
+            </>
+          )}
+        </section>
       </div>
     </div>
   );
 }
-

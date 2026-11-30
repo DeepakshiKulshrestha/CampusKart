@@ -19,9 +19,11 @@ import {
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import Button from './Button';
+import useUnreadMessages from './useUnreadMessages';
 
 export default function Navbar({ onLogout }) {
-  const { user, logout, isAdmin } = useAuth();
+  const { user, logout, isAdmin, isAuthenticated } = useAuth();
+  const unread = useUnreadMessages(isAuthenticated);
   const [isDropdownOpen, setIsDropdownOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const dropdownRef = useRef(null);
@@ -52,7 +54,7 @@ export default function Navbar({ onLogout }) {
     { label: 'Dashboard', path: '/dashboard', authRequired: true },
     { label: 'My Listings', path: '/my-listings', authRequired: true },
     { label: 'Interests', path: '/interests', authRequired: true },
-    { label: 'Chat (demo)', path: '/chat', authRequired: true },
+    { label: unread > 0 ? `Messages (${unread > 99 ? '99+' : unread})` : 'Messages', path: '/chat', authRequired: true },
   ];
 
   const initials = user
@@ -203,7 +205,7 @@ export default function Navbar({ onLogout }) {
                       className="flex items-center gap-2.5 rounded-2xl px-3 py-2 text-xs font-medium text-[#111111] hover:bg-[#F5F5F2] transition"
                     >
                       <MessageSquare className="h-4 w-4 text-[#0638C9]" />
-                      <span>Negotiation Chat</span>
+                      <span>Messages{unread > 0 ? ` (${unread > 99 ? '99+' : unread})` : ''}</span>
                     </Link>
                     <Link
                       to="/interests"

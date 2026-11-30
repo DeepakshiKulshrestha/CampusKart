@@ -28,6 +28,12 @@ import PaymentSimulationPage from './pages/PaymentSimulationPage';
 import TransactionHistoryPage from './pages/TransactionHistoryPage';
 import ChatPage from './pages/ChatPage';
 import NotFoundPage from './pages/NotFoundPage';
+import {
+  ForgotPasswordPage,
+  ResetPasswordPage,
+  AccessDeniedPage,
+  UnauthorizedPage,
+} from './pages/AuthFlowPages';
 
 // Scroll to top on every route change
 function ScrollToTop() {
@@ -99,6 +105,10 @@ function App() {
           {/* Dedicated Standalone Fullscreen Auth Pages */}
           <Route path="/login" element={<LoginPage />} />
           <Route path="/register" element={<RegisterPage />} />
+          <Route path="/forgot-password" element={<ForgotPasswordPage />} />
+          <Route path="/reset-password" element={<ResetPasswordPage />} />
+          <Route path="/access-denied" element={<AccessDeniedPage />} />
+          <Route path="/unauthorized" element={<UnauthorizedPage />} />
         </Routes>
       </Router>
     </AuthProvider>
